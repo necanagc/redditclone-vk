@@ -1,0 +1,100 @@
+name: Test and deploy
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with: 
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run tests
+        run: go test ./...
+  
+  deploy:
+    needs: test
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with: 
+          go-version-file: go.mod
+          cache: true
+      
+      - name: Build Linux binary
+        run: |
+          mkdir -p build
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+            go build -o build/redditclone ./cmd/redditclone
+      
+      - name: Configure SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$SSH_HOST" >> ~/.ssh/known_hosts
+      
+      - name: Upload application files
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+        run: |
+          scp -i ~/.ssh/deploy_key \
+            build/redditclone \
+            "$SSH_USER@$SSH_HOST:$DEPLOY_PATH/redditclone.new"
+
+          scp -i ~/.ssh/deploy_key -r static \
+            "$SSH_USER@$SSH_HOST:$DEPLOY_PATH/"
+      
+
+      - name: Restart application
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+        run: |
+          ssh -i ~/.ssh/deploy_key \
+            "$SSH_USER@$SSH_HOST" \
+            "DEPLOY_PATH='$DEPLOY_PATH' JWT_SECRET='$JWT_SECRET' bash -s" <<'REMOTE'
+          set -eu
+
+          cd "$DEPLOY_PATH"
+          chmod 755 redditclone.new
+          mv -f redditclone.new redditclone
+          if [ -f app.pid ]; then
+            old_pid="$(cat app.pid)"
+
+            if kill -0 "$old_pid" 2>/dev/null; then
+              kill "$old_pid"
+            fi
+          fi
+
+          nohup env JWT_SECRET="$JWT_SECRET" ./redditclone \
+            >> app.log 2>&1 &
+          echo "$!" > app.pid
+
+          sleep 3
+          curl --fail --silent --show-error \
+            http://127.0.0.1:8080/api/posts/ \
+            >/dev/null
+          REMOTE
